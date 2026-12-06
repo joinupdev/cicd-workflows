@@ -1,0 +1,100 @@
+name: node-tests
+
+# Runs a Node project's test suite. Called from each app repo's tests workflow:
+#
+#   jobs:
+#     test:
+#       uses: joinupdev/cicd-workflows/.github/workflows/node-tests.yml@main
+#       with:
+#         postgres-version: "17"
+#         env: |
+#           JWT_SECRET=placeholder
+
+on:
+  workflow_call:
+    inputs:
+      node-version:
+        description: Node.js version to run on
+        type: string
+        default: "22"
+      postgres-version:
+        description: >-
+          Start a throwaway Postgres of this version (e.g. "17") on localhost:5432 and point
+          DATABASE_URL at it. Leave empty when the tests need no database.
+        type: string
+        default: ""
+      prisma-generate:
+        description: Run `npx prisma generate` before the tests (for a gitignored client)
+        type: boolean
+        default: false
+      typecheck:
+        description: Run `npx tsc --noEmit` before the tests
+        type: boolean
+        default: false
+      test-command:
+        description: Command that runs the tests
+        type: string
+        default: npm test
+      env:
+        description: >-
+          Extra environment variables for the tests, one KEY=VALUE per line. Blank lines and
+          lines starting with # are ignored. Only for non-secret placeholder values: these are
+          visible in the workflow file and the run logs.
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Run tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: npm
+
+      - name: Set test environment
+        if: inputs.env != ''
+        env:
+          TEST_ENV: ${{ inputs.env }}
+        run: |
+          printf '%s\n' "$TEST_ENV" \
+            | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' \
+            | grep -vE '^(#|$)' >> "$GITHUB_ENV"
+
+      - name: Start Postgres
+        if: inputs.postgres-version != ''
+        env:
+          PG_VERSION: ${{ inputs.postgres-version }}
+        run: |
+          docker run -d --name postgres \
+            -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=test \
+            -p 5432:5432 "postgres:${PG_VERSION}"
+          for i in $(seq 1 30); do
+            docker exec postgres pg_isready -U postgres -d test -h 127.0.0.1 && break
+            sleep 2
+          done
+          docker exec postgres pg_isready -U postgres -d test -h 127.0.0.1
+          echo "DATABASE_URL=postgresql://postgres:postgres@localhost:5432/test" >> "$GITHUB_ENV"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate Prisma client
+        if: inputs.prisma-generate
+        run: npx prisma generate
+
+      - name: Type check
+        if: inputs.typecheck
+        run: npx tsc --noEmit
+
+      - name: Run tests
+        run: ${{ inputs.test-command }}
