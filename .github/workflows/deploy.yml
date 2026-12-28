@@ -10,15 +10,109 @@ on:
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    # Longer than the worst case below: 5 minutes of retries plus one last
+    # request of up to 5 minutes.
+    timeout-minutes: 15
     steps:
       - name: Trigger Watchtower Update
+        shell: bash
+        env:
+          WATCHTOWER_URL: https://watchtower.joinup.co.in/v1/update
+          WATCHTOWER_TOKEN: ${{ secrets.WATCHTOWER_TOKEN }}
+          # Watchtower answers only when the update is over. That usually takes
+          # seconds; its own limit is 10 minutes.
+          MAX_REQUEST_SECONDS: 300
+          # No new attempt starts later than this after the first one.
+          RETRY_WINDOW_SECONDS: 300
+          RETRY_DELAY_SECONDS: 15
         run: |
-          curl -X POST \
-            -H "Authorization: Bearer ${{ secrets.WATCHTOWER_TOKEN }}" \
-            -H "Content-Type: application/json" \
-            https://watchtower.joinup.co.in/v1/update
+          body_file=$(mktemp)
+          header_file=$(mktemp)
 
-      - name: Verify Deployment
-        run: |
-          echo "Watchtower update triggered successfully at $(date)"
-          echo "Application should be updated shortly"
+          # The "| " prefix keeps the runner from reading a response line as a
+          # workflow command.
+          print_body() {
+            local body
+            body=$(head -c 4000 "$body_file" | tr -d '\000\r')
+            if [ -n "$WATCHTOWER_TOKEN" ]; then
+              body=${body//"$WATCHTOWER_TOKEN"/***}
+            fi
+            printf '%s\n' "${body:-(empty)}" | sed 's/^/| /'
+          }
+
+          attempt=0
+          while true; do
+            attempt=$((attempt + 1))
+            : > "$body_file"
+            : > "$header_file"
+
+            # The token goes in on stdin, so it is not on the command line.
+            curl_exit=0
+            status=$(printf 'Authorization: Bearer %s\n' "$WATCHTOWER_TOKEN" |
+              curl --silent --show-error -X POST \
+                --connect-timeout 10 \
+                --max-time "$MAX_REQUEST_SECONDS" \
+                -H @- \
+                -H "Content-Type: application/json" \
+                --dump-header "$header_file" \
+                --output "$body_file" \
+                --write-out '%{http_code}' \
+                "$WATCHTOWER_URL") || curl_exit=$?
+
+            delay=$RETRY_DELAY_SECONDS
+            if [ "$curl_exit" -ne 0 ]; then
+              result="no complete response (curl exit code $curl_exit, HTTP status $status)"
+              retry=true
+            else
+              result="HTTP $status"
+              case "$status" in
+                2??)
+                  break
+                  ;;
+                429)
+                  # Another update is running.
+                  retry=true
+                  retry_after=$(tr -d '\r' < "$header_file" |
+                    awk 'tolower($1) == "retry-after:" { print $2 }' | tail -n 1)
+                  if [[ "$retry_after" =~ ^[0-9]{1,2}$ ]]; then
+                    delay=$((10#$retry_after))
+                  fi
+                  ;;
+                404 | 5??)
+                  # The address answers 404 for about 30 seconds after
+                  # Watchtower restarts.
+                  retry=true
+                  ;;
+                *)
+                  retry=false
+                  ;;
+              esac
+            fi
+
+            echo "Attempt $attempt: $result"
+            print_body
+
+            if [ "$retry" = false ]; then
+              echo "::error::Watchtower update request failed: $result. Not retried."
+              exit 1
+            fi
+            if [ $((SECONDS + delay)) -gt "$RETRY_WINDOW_SECONDS" ]; then
+              echo "::error::Watchtower update request failed after $attempt attempt(s): $result."
+              exit 1
+            fi
+
+            echo "Trying again in $delay seconds"
+            sleep "$delay"
+          done
+
+          echo "Attempt $attempt: $result"
+          print_body
+
+          # The update covers every container Watchtower manages, so a failure
+          # here may belong to another application: warn, don't fail the job.
+          if jq -e '.summary | (.failed // 0) > 0 or .scan_failed == true' "$body_file" > /dev/null 2>&1; then
+            echo "::warning::Watchtower answered $result but reported failures. See the response in the log."
+          fi
+
+          echo "Watchtower answered the update request with $result."
+          echo "This job did not check that the application is running the new image or is healthy."
