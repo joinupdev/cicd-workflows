@@ -33,3 +33,7 @@ jobs:
           # A larger diff than this is cut. The second setting covers models PR-Agent doesn't know.
           config.max_model_tokens: "200000"
           config.custom_model_max_tokens: "200000"
+          # Also review commits pushed to an open PR. Without this they are skipped, with a green check.
+          # The review comment is updated in place. Merges of the base branch and bot commits are left out.
+          github_action_config.handle_push_trigger: "true"
+          github_action_config.push_commands: "/review"
