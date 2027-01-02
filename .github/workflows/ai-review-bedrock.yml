@@ -1,0 +1,74 @@
+name: Reusable AI Review (Bedrock)
+
+# Reviews a pull request with Kimi K3.2 Flash on Amazon Bedrock, or Ergo 1.0 if Flash fails.
+# The reviewer is ai-review/review.py in this repo. Called from each app repo:
+#
+#   jobs:
+#     review:
+#       if: vars.AI_REVIEW_ROLE_ARN != '' && !github.event.pull_request.draft
+#       uses: joinupdev/cicd-workflows/.github/workflows/ai-review-bedrock.yml@main
+#       permissions:
+#         contents: read
+#         pull-requests: write
+#         id-token: write
+#       with:
+#         role-arn: ${{ vars.AI_REVIEW_ROLE_ARN }}
+#
+# The app repo may add .github/review-notes.md with facts the reviewer should know. This repo is
+# public, so nothing about the apps' internals belongs here.
+
+on:
+  workflow_call:
+    inputs:
+      role-arn:
+        description: AWS role to assume through GitHub's OIDC provider. It needs bedrock:InvokeModel on both models.
+        type: string
+        required: true
+      aws-region:
+        description: Region to call Bedrock from
+        type: string
+        default: ap-south-1
+
+jobs:
+  review:
+    name: AI review
+    runs-on: ubuntu-latest
+    # review.py stops by itself after 40 minutes and then still posts what it has.
+    timeout-minutes: 50
+    permissions:
+      contents: read
+      pull-requests: write
+      id-token: write
+    steps:
+      # The pull request's code is only read, never run, and gets no token.
+      - name: Check out the pull request
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: app
+
+      - name: Check out the reviewer
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: joinupdev/cicd-workflows
+          ref: main
+          persist-credentials: false
+          path: reviewer
+
+      - name: Install the AWS SDK
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet --disable-pip-version-check -r reviewer/ai-review/requirements.txt
+
+      - name: Sign in to AWS
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ inputs.role-arn }}
+          aws-region: ${{ inputs.aws-region }}
+
+      - name: Review
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: '"$RUNNER_TEMP/venv/bin/python" -I reviewer/ai-review/review.py --repo-dir app'
